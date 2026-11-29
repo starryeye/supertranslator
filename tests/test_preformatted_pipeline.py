@@ -520,6 +520,33 @@ def test_generic_long_document_packages_preserve_targets_across_boundary(tmp_pat
     assert targets[0].count('Observe the specimen.') == 201
 
 
+def test_numbered_parentheses_stay_exact_as_protected_list_markers(tmp_path):
+    source = (b'<html><body><pre>   (1)  Open the valve.\n'
+              b'   (12) Close the valve.</pre></body></html>')
+    run, _ = _generic_run(tmp_path, source)
+    assert _command('prepare-preformatted', run) == 0
+    _generic_review(run, [
+        _block(1, 1, [1], 'list-item', 'Open the valve.',
+               {'depth': 0, 'marker_span': {'line_id': 'line-000001', 'start': 3, 'end': 6}}),
+        _block(2, 1, [2], 'list-item', 'Close the valve.',
+               {'depth': 0, 'marker_span': {'line_id': 'line-000002', 'start': 3, 'end': 7}}),
+    ])
+    assert _command('materialize-preformatted', run) == 0
+    assert _command('extract', run) == 0
+
+    segments = [s for s in read_segments(run / 'segments.jsonl') if s.target]
+    assert [s.source_text for s in segments] == [
+        '⟦WT:000000⟧  Open the valve.\n', '⟦WT:000000⟧ Close the valve.',
+    ]
+    assert [[BeautifulSoup(token.value, 'html.parser').get_text() for token in s.protected]
+            for s in segments] == [['   (1)'], ['   (12)']]
+    soup = BeautifulSoup((run / 'preformatted-source.html').read_bytes(), 'html.parser')
+    assert [item.get_text() for item in soup.select('[role="listitem"]')] == [
+        '   (1)  Open the valve.\n', '   (12) Close the valve.',
+    ]
+    assert (run / 'source.html').read_bytes() == source
+
+
 @pytest.mark.parametrize('mutation', ['foreign-line', 'wrong-hash', 'outside-column'])
 def test_generic_malformed_wrapped_url_review_fails_before_projection(tmp_path, mutation):
     # Accepting guessed URL bytes, foreign endpoints or invalid offsets breaks this.

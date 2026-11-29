@@ -28,7 +28,7 @@ from supertranslator.preformatted_contract import (
 
 
 _NEWLINE = re.compile(r"\r\n|\r|\n")
-_MARKER = re.compile(r"(?:[-*+•]|[0-9]+[.)]|[A-Za-z][.)])\Z")
+_MARKER = re.compile(r"(?:[-*+•]|[0-9]+[.)]|[A-Za-z][.)]|\([0-9]+\))\Z")
 _EXCLUDED = {"script", "style", "noscript", "svg", "math"}
 _MAX_CHARS = 12000
 

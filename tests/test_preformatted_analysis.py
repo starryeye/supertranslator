@@ -279,3 +279,22 @@ def test_list_markers_must_lead_first_line_and_depth_transitions_are_supported()
     ])
     with pytest.raises(ValueError, match="marker"):
         validate(interior, packages_for(interior), interior_payload)
+
+
+@pytest.mark.parametrize(("line", "start", "end"), [
+    ("  (A) Item", 2, 5),
+    ("  (1 Item", 2, 4),
+    ("  (1)Item", 2, 5),
+    ("See (1) Item", 4, 7),
+])
+def test_parenthesized_list_marker_rejects_malformed_or_inline_text(line, start, end):
+    analyze, packages_for, validate = _api()
+    source = analyze(f"<pre>{line}</pre>")
+    packages = packages_for(source)
+    payload = _review_payload(source, packages, [
+        _block(["line-000001"], role="list-item", evidence="Item",
+               metadata={"depth": 0,
+                         "marker_span": {"line_id": "line-000001", "start": start, "end": end}}),
+    ])
+    with pytest.raises(ValueError, match="list marker"):
+        validate(source, packages, payload)
