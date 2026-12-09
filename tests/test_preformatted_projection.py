@@ -592,6 +592,78 @@ def test_extracted_id_targets_have_source_bound_markers_and_unchanged_attributes
         _api()[2](artifact, marked)  # unmarked/final contract has no markers
 
 
+def test_projection_binds_mixed_flow_extraction_shape(tmp_path):
+    from dataclasses import replace
+    from supertranslator.assemble import assemble_page
+    from supertranslator.extract import extract_segments
+    from supertranslator.models import Translation
+    from supertranslator.protection import protect_fragment
+
+    source = ('<html><head></head><body><main>Opening <em>short</em> remark.'
+              '<section id="part"><p>Independent paragraph.</p></section>'
+              '<pre id="kept" class="language-text">code  here</pre></main>'
+              '<pre id="notes">Reviewed prose</pre></body></html>')
+    analysis, review = _review(source, [
+        {"line_ids": ["line-000001"], "role": "prose", "evidence": "Reviewed prose"},
+    ])
+    project, _, verify_output = _api()
+    artifact = project(source, analysis, review)
+    run = tmp_path / "run"
+    run.mkdir()
+    staged = run / "derived.html"
+    staged.write_text(artifact.unmarked_html, encoding="utf-8")
+    segments = extract_segments(staged, run / "segments.jsonl")
+    marked = staged.read_text(encoding="utf-8")
+    actual = BeautifulSoup(marked, "lxml")
+    assert actual.main.get("data-wt-segment") is None
+    assert actual.main.span.get_text() == "Opening short remark."
+    assert "Independent paragraph." not in segments[0].source_text
+    verify_output(artifact, marked, segments=segments)
+
+    for changed in (
+        marked.replace("<span data-wt-segment=", '<span hidden="" data-wt-segment=', 1),
+        marked.replace("<section id=", '<section title="changed" id=', 1),
+        marked.replace("Opening ", "Different "),
+        marked.replace("</span><section", "</span><div></div><section", 1),
+    ):
+        assert changed != marked
+        with pytest.raises(ValueError):
+            verify_output(artifact, changed, segments=segments)
+
+    legacy = BeautifulSoup(marked, "lxml")
+    legacy.main["data-wt-segment"] = legacy.main.span["data-wt-segment"]
+    legacy.main.span.unwrap()
+    legacy_text, legacy_tokens = protect_fragment(legacy.main.decode_contents())
+    legacy_segments = [replace(segments[0], source_text=legacy_text, protected=legacy_tokens), *segments[1:]]
+    verify_output(artifact, str(legacy), segments=legacy_segments)
+    with pytest.raises(ValueError):
+        verify_output(artifact, str(legacy), segments=segments)
+
+    (run / "assets").mkdir()
+    (run / artifact.css_path).write_bytes(artifact.css_bytes)
+    output = assemble_page(
+        staged, {item.id: item for item in segments},
+        {item.id: Translation(item.id, item.source_text.replace("Opening ", "첫 "), None, {})
+         for item in segments},
+        {}, tmp_path / "out", "https://example.com/",
+    )
+    finished = output.read_text(encoding="utf-8")
+    assert "첫 <em>short</em> remark." in finished
+    verify_output(artifact, finished)
+    verify_output(artifact, finished, isolated_flow_layout=True)
+    with pytest.raises(ValueError):
+        verify_output(artifact, finished, isolated_flow_layout=False)
+    with pytest.raises(ValueError):
+        verify_output(artifact, finished.replace("code  here", "code here"), isolated_flow_layout=True)
+    def move_retained(html):
+        doc = BeautifulSoup(html, "lxml")
+        doc.select_one("#part").append(doc.select_one("#kept").extract())
+        return str(doc)
+
+    with pytest.raises(ValueError):
+        verify_output(artifact, move_retained(finished))
+
+
 def test_raw_source_cannot_supply_extraction_marker():
     source = ('<html><head></head><body><pre>Reviewed prose</pre>'
               '<input id="query" aria-label="Search" data-wt-segment="seg-000001">'

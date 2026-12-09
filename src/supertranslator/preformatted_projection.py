@@ -17,8 +17,9 @@ from supertranslator.preformatted_contract import (
     ProjectionArtifact, ReviewedBlocks, canonical_sha256,
 )
 from supertranslator.extract import (
-    _attribute_targets, _content_owners, _fragment_without_owned_descendants,
-    _has_translatable_text,
+    _Draft, _attribute_targets, _content_owners, _fragment_without_owned_descendants,
+    _has_translatable_text, _isolate_mixed_flow_runs, _is_location_boundary,
+    _location_payload,
 )
 from supertranslator.models import Segment
 from supertranslator.protection import protect_fragment
@@ -494,9 +495,12 @@ def encode_projection_transport(marked_html: str, artifact: ProjectionArtifact) 
                                              for item in artifact.evidence["constraints"]))
 
 
-def verify_projected_output(artifact: ProjectionArtifact, output_html: str,
-                            *, segments: list[Segment] | None = None) -> None:
-    """Check immutable block, anchor and literal identities after downstream assembly."""
+def verify_projected_output(
+    artifact: ProjectionArtifact, output_html: str, *,
+    segments: list[Segment] | None = None,
+    isolated_flow_layout: bool | None = None,
+) -> bool:
+    """Check immutable source identities; return the layout of a verified marked extraction."""
     if not isinstance(artifact, ProjectionArtifact) or not isinstance(output_html, str):
         _fail("projection artifact and output HTML are required")
     evidence = artifact.to_dict()["evidence"]
@@ -505,6 +509,8 @@ def verify_projected_output(artifact: ProjectionArtifact, output_html: str,
         _fail("projection artifact digest mismatch")
     soup = BeautifulSoup(output_html, "html.parser")
     markers = soup.select("[data-wt-segment]")
+    consumer_markup = artifact.unmarked_html
+    marked_isolated = False
     if segments is None:
         if markers:
             _fail("unmarked or final projection contains extraction markers")
@@ -514,29 +520,41 @@ def verify_projected_output(artifact: ProjectionArtifact, output_html: str,
         # Reuse the extractor's own target selection on the held, unmarked
         # projection. The manifest names markers; source-derived targets own them.
         source = BeautifulSoup(artifact.unmarked_html, "lxml")
-        source_tags = source.find_all(True)
+        original_tag_count = len(source.find_all(True))
+        observed_soup = BeautifulSoup(output_html, "lxml")
+        marked_tags = observed_soup.find_all(True)
         names = _attribute_targets(source)
-        content_owners = _content_owners(source, set(names))
+        isolated = _isolate_mixed_flow_runs(source, set(names))
+        mixed_flow = bool(isolated)
+        if mixed_flow and len(marked_tags) == original_tag_count:
+            # Old provenance used the original shape. Still require that
+            # shape, marker ownership, and source payloads exactly match.
+            source = BeautifulSoup(artifact.unmarked_html, "lxml")
+            names = _attribute_targets(source)
+            isolated = set()
+        source_tags = source.find_all(True)
+        marked_isolated = bool(isolated)
+        content_owners = _content_owners(source, set(names), isolated)
         target_ids = content_owners | set(names)
-        expected_positions = []
+        expected_targets = []
         for index, tag in enumerate(source_tags):
             if id(tag) not in target_ids:
                 continue
             fragment = _fragment_without_owned_descendants(tag, content_owners)
             protected_fragment, _ = protect_fragment(fragment)
-            if (id(tag) in content_owners and _has_translatable_text(protected_fragment)) or names.get(id(tag)):
-                expected_positions.append(index)
-        marked_tags = BeautifulSoup(output_html, "lxml").find_all(True)
-        if len(marked_tags) != len(source_tags) or len(segments) != len(expected_positions):
+            has_content = id(tag) in content_owners and _has_translatable_text(protected_fragment)
+            if has_content or names.get(id(tag)):
+                expected_targets.append((index, has_content))
+        if len(marked_tags) != len(source_tags) or len(segments) != len(expected_targets):
             _fail("extraction marker target count differs from source projection")
-        expected_by_position = {position: (ordinal, segment)
-                                for ordinal, (position, segment) in enumerate(zip(
-                                    expected_positions, segments, strict=True), 1)}
+        expected_by_position = {position: (ordinal, has_content, segment)
+                                for ordinal, ((position, has_content), segment) in enumerate(zip(
+                                    expected_targets, segments, strict=True), 1)}
         if len({segment.id for segment in segments}) != len(segments):
             _fail("extraction segment IDs duplicated")
         for position, (original, observed) in enumerate(zip(source_tags, marked_tags, strict=True)):
             owned = expected_by_position.get(position)
-            segment = owned[1] if owned is not None else None
+            segment = owned[2] if owned is not None else None
             expected_id = segment.id if segment is not None else None
             if (observed.name != original.name or observed.get("id") != original.get("id")
                     or observed.get("data-wt-segment") != expected_id):
@@ -544,6 +562,27 @@ def verify_projected_output(artifact: ProjectionArtifact, output_html: str,
             if segment is not None and (not segment.target or segment.id != f"seg-{owned[0]:06d}"
                                         or segment.locator != f"[data-wt-segment='{segment.id}']"):
                 _fail("extraction segment manifest identity changed")
+            if mixed_flow:
+                observed.attrs.pop("data-wt-segment", None)
+        if mixed_flow:
+            consumer_markup = str(source)
+            if str(observed_soup) != consumer_markup:
+                _fail("extraction changed the source-derived mixed flow DOM")
+            for position, (_, _, segment) in expected_by_position.items():
+                source_tags[position]["data-wt-segment"] = segment.id
+            for position, (_, has_content, segment) in expected_by_position.items():
+                original = source_tags[position]
+                payload = _location_payload(
+                    _Draft(original, [], segment.semantic_type, has_content, names.get(id(original), ()))
+                )
+                expected_text, tokens = protect_fragment(payload)
+                expected_tokens = [
+                    (token.token, "location" if _is_location_boundary(token.value) else token.kind, token.value)
+                    for token in tokens
+                ]
+                if (segment.source_text != expected_text
+                        or [(t.token, t.kind, t.value) for t in segment.protected] != expected_tokens):
+                    _fail("extraction mixed flow payload differs from source ownership")
     blocks = list(evidence["blocks"])
     found = soup.select("[data-wt-preformatted-block]")
     if [tag.get("data-wt-preformatted-block") for tag in found] != [x["id"] for x in blocks]:
@@ -638,21 +677,29 @@ def verify_projected_output(artifact: ProjectionArtifact, output_html: str,
     actual_retained = [tag for tag in soup.find_all("pre")
                        if tag.find_parent(attrs={"data-wt-preformatted-root": True}) is None
                        and not tag.has_attr("data-wt-preformatted-block")]
-    # Existing extract/assemble consumers parse with lxml before serializing.
-    # Derive their exact all-child path from the held projection, never from
-    # the translated output under verification.
-    consumer_soup = BeautifulSoup(str(BeautifulSoup(artifact.unmarked_html, "lxml")), "html.parser")
-    consumer_retained = [tag for tag in consumer_soup.find_all("pre")
-                         if tag.find_parent(attrs={"data-wt-preformatted-root": True}) is None
-                         and not tag.has_attr("data-wt-preformatted-block")]
     if len(actual_retained) != len(retained):
         _fail("retained explicit source constraint count changed")
-    if len(consumer_retained) != len(retained):
-        _fail("held projection consumer constraint mapping changed")
+    # Derive each whole alternative path vector from the authenticated
+    # projection. Runtime callers pin final QA to their verified extraction.
+    options = []
+    if output_html == artifact.unmarked_html:
+        options.append([item["projected_path"] for item in retained])
+    elif retained:
+        candidate = BeautifulSoup(consumer_markup, "lxml")
+        layouts = [str(candidate)]
+        if segments is None and isolated_flow_layout is not False:
+            _isolate_mixed_flow_runs(candidate, set(_attribute_targets(candidate)))
+            normalized = str(candidate)
+            layouts = [normalized] if isolated_flow_layout is True else [layouts[0], normalized]
+        for layout in layouts:
+            parsed = BeautifulSoup(layout, "html.parser")
+            options.append([_path(tag) for tag in parsed.find_all("pre")
+                            if tag.find_parent(attrs={"data-wt-preformatted-root": True}) is None
+                            and not tag.has_attr("data-wt-preformatted-block")])
+    if retained and [_path(tag) for tag in actual_retained] not in options:
+        _fail("retained explicit source constraint identity or order changed")
     for ordinal, (item, tag) in enumerate(zip(retained, actual_retained, strict=True), 1):
-        expected_path = (item["projected_path"] if output_html == artifact.unmarked_html
-                         else _path(consumer_retained[ordinal - 1]))
-        if (item["retained_pre_ordinal"] != ordinal or _path(tag) != expected_path
+        if (item["retained_pre_ordinal"] != ordinal
                 or _attrs(tag) != item["attributes"]
                 or tag.get_text() != item["text"]):
             _fail("retained explicit source constraint identity or order changed")
@@ -674,3 +721,4 @@ def verify_projected_output(artifact: ProjectionArtifact, output_html: str,
         selected = matches[0]
         used.add(id(selected))
         last_position[block_id] = positions[id(selected)]
+    return marked_isolated

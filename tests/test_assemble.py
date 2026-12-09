@@ -638,6 +638,42 @@ def test_assembly_translates_nested_markers_after_parent_replacement(
     assert items[1].get_text(" ", strip=True) == "내부 항목"
 
 
+def test_assembly_preserves_mixed_flow_ownership(tmp_path: Path) -> None:
+    source = write_source(
+        tmp_path,
+        '<main id="article">Before <a id="link" href="#sub" title="Help">documentation</a> now.'
+        '<section id="sub"><p>Independent paragraph.</p></section>'
+        'After <code>client_id</code> returns.'
+        '<p translate="no" id="literal">Keep this exact.</p></main>',
+    )
+    extracted = extract_segments(source, source.parent / "segments.jsonl")
+    marked = BeautifulSoup(source.read_text("utf-8"), "lxml")
+    assert not marked.main.has_attr("data-wt-segment")
+    replacements = {"Before": "먼저", "documentation": "문서", "now.": "를 확인하세요.",
+                    "Help": "도움말", "Independent paragraph.": "독립 문단.",
+                    "After": "이후", "returns.": "가 반환됩니다."}
+
+    def draft(item):
+        translated = item.source_text
+        for before, after in replacements.items():
+            translated = translated.replace(before, after)
+        return translation(item.id, translated)
+
+    result = assemble_page(
+        source, {item.id: item for item in extracted},
+        {item.id: draft(item) for item in extracted}, {}, tmp_path / "out", "https://example.com/",
+    )
+    soup = BeautifulSoup(result.read_text("utf-8"), "lxml")
+    assert soup.main.get_text(" ", strip=True) == (
+        "먼저 문서 를 확인하세요. 독립 문단. 이후 client_id 가 반환됩니다. Keep this exact."
+    )
+    assert soup.select_one("#link").attrs == {"id": "link", "href": "#sub", "title": "도움말"}
+    assert soup.select_one("main > #link") is not None
+    assert soup.select_one("#sub > p").get_text() == "독립 문단."
+    assert str(soup.main.code) == "<code>client_id</code>"
+    assert str(soup.select_one("#literal")) == '<p id="literal" translate="no">Keep this exact.</p>'
+
+
 def test_assembly_restores_translated_accessibility_attributes_with_escaping(
     tmp_path: Path,
 ) -> None:

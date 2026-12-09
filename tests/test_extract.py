@@ -11,6 +11,7 @@ from supertranslator.extract import (
 )
 from supertranslator.models import read_segments
 from supertranslator.protection import ProtectionError, protect_fragment, restore_tokens
+from supertranslator.zones import ZoneContractError, build_zones
 
 
 def write_html(tmp_path: Path, html: str) -> Path:
@@ -575,6 +576,66 @@ def test_nested_list_items_are_independent_non_overlapping_segments(tmp_path: Pa
         "seg-000001",
         "seg-000002",
     ]
+
+
+def test_mixed_flow_owner_does_not_exceed_zone_budget(tmp_path: Path) -> None:
+    source = write_html(
+        tmp_path,
+        '<nav><ol><li><a href="#body">Guide</a>'
+        '<ol><li><a href="#intro">Introduction</a></li></ol></li></ol></nav>'
+        '<main id="body">'
+        + '<section><p>One short independent paragraph.</p></section>' * 450
+        + 'Acknowledgment without a paragraph tag.</main>'
+        '<div id="inline-only">A short <em>inline</em> container.</div>',
+    )
+    segments = extract_segments(source, tmp_path / "segments.jsonl")
+    zones = build_zones(segments, max_chars=12000, target_zones=3)
+    soup = BeautifulSoup(source.read_text(encoding="utf-8"), "lxml")
+    assert [sid for zone in zones for sid in zone.target_ids] == [s.id for s in segments]
+    assert not soup.main.has_attr("data-wt-segment")
+    assert [s.source_text for s in segments if "Acknowledgment" in s.source_text] == [
+        "Acknowledgment without a paragraph tag.",
+    ]
+    assert [r["href"] for r in soup.nav.select("a")] == ["#body", "#intro"]
+    assert [li["data-wt-segment"] for li in soup.nav.select("li")] == [
+        "seg-000001", "seg-000002",
+    ]
+    assert soup.select_one("#inline-only").has_attr("data-wt-segment")
+    assert soup.select_one("#inline-only > span") is None
+
+
+def test_genuinely_oversized_paragraph_still_fails_planning(tmp_path: Path) -> None:
+    source = write_html(tmp_path, "<main>Introduction<p>" + ("ordinary prose " * 1000) + "</p></main>")
+    segments = extract_segments(source, tmp_path / "segments.jsonl")
+    with pytest.raises(ZoneContractError, match=r"indivisible segment seg-000002 exceeds max_chars"):
+        build_zones(segments, max_chars=12000, target_zones=3)
+
+
+@pytest.mark.parametrize("control", ["blockquote", "textarea"])
+def test_mixed_flow_fallback_child_does_not_reselect_container(
+    tmp_path: Path, control: str
+) -> None:
+    source = write_html(
+        tmp_path, "<main>Opening remark."
+        + "<section><p>One independent paragraph.</p></section>" * 450
+        + f"<{control}>Independent text.</{control}></main>",
+    )
+    segments = extract_segments(source, tmp_path / "segments.jsonl")
+    build_zones(segments, max_chars=12000, target_zones=3)
+    own, = [s for s in segments if "Independent text" in s.source_text]
+    expected = "Independent text." if control == "blockquote" else "<textarea>Independent text.</textarea>"
+    assert restore_tokens(own.source_text, own.protected) == expected
+    soup = BeautifulSoup(source.read_text(encoding="utf-8"), "lxml")
+    assert not soup.main.has_attr("data-wt-segment")
+
+
+def test_inline_only_label_does_not_split_container(tmp_path: Path) -> None:
+    source = write_html(tmp_path, "<div>Read <label>Details</label> afterwards.</div>")
+    segments = extract_segments(source, tmp_path / "segments.jsonl")
+    soup = BeautifulSoup(source.read_text(encoding="utf-8"), "lxml")
+    assert len(segments) == 2
+    assert soup.div.has_attr("data-wt-segment")
+    assert soup.div.label.has_attr("data-wt-segment")
 
 
 def test_nested_table_cells_keep_typed_row_groups_and_locators(tmp_path: Path) -> None:

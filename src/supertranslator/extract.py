@@ -49,6 +49,17 @@ _FLOW_CONTAINER_TAGS = {
     "nav",
     "section",
 }
+_FLOW_SUBCONTAINERS = {"blockquote", "details", "fieldset", "figure", "form"}
+_FLOW_BOUNDARIES = (_BLOCK_TAGS - {"label"}) | _FLOW_CONTAINER_TAGS | _FLOW_SUBCONTAINERS | {
+    "dl", "hr", "menu", "ol", "pre", "table", "ul",
+}
+# Unknown elements and controls are left where they are. Only unambiguously
+# phrasing children can safely share a new inline container.
+_FLOW_PHRASING = {
+    "a", "abbr", "b", "bdi", "bdo", "br", "cite", "code", "data", "del", "dfn",
+    "em", "i", "img", "ins", "kbd", "label", "mark", "q", "ruby", "s", "samp",
+    "small", "span", "strong", "sub", "sup", "textarea", "time", "u", "var", "wbr",
+}
 _EXCLUDED_TAGS = {"script", "style", "noscript", "pre", "code", "svg", "math"}
 TRANSLATABLE_ATTRIBUTES = (
     "alt",
@@ -122,7 +133,8 @@ def extract_segments(source_html: Path, segments_path: Path) -> list[Segment]:
         )
 
     attribute_names = _attribute_targets(soup)
-    content_owners = _content_owners(soup, set(attribute_names))
+    isolated = _isolate_mixed_flow_runs(soup, set(attribute_names))
+    content_owners = _content_owners(soup, set(attribute_names), isolated)
     target_elements = content_owners | set(attribute_names)
     row_numbers = {
         id(row): index
@@ -240,7 +252,62 @@ def _previous_extraction(
     return segments
 
 
-def _content_owners(soup: BeautifulSoup, attribute_targets: set[int]) -> set[int]:
+def _isolate_mixed_flow_runs(
+    soup: BeautifulSoup, attribute_targets: set[int]
+) -> set[int]:
+    """Keep a mixed container's local prose out of its block descendants."""
+    isolated: set[int] = set()
+    mixed = {
+        id(tag) for tag in soup.find_all(_FLOW_CONTAINER_TAGS)
+        if _is_candidate(tag) and any(
+            isinstance(child, Tag) and child.name in _FLOW_BOUNDARIES for child in tag.children
+        )
+    }
+    if not mixed:
+        return isolated
+
+    independent = attribute_targets | _content_owners(soup, attribute_targets)
+    for container in soup.find_all(_FLOW_CONTAINER_TAGS | _FLOW_SUBCONTAINERS):
+        if id(container) in mixed:
+            owner = container
+        elif container.name in _FLOW_SUBCONTAINERS and _is_candidate(container):
+            owner = _text_owner(container, attribute_targets)
+            if owner is None or id(owner) not in mixed:
+                continue
+        else:
+            continue
+        runs: list[list[NavigableString | Tag]] = [[]]
+        for child in container.children:
+            if type(child) is NavigableString or (
+                isinstance(child, Tag) and child.name in _FLOW_PHRASING
+                and id(child) not in independent
+                and child.find(_FLOW_BOUNDARIES) is None
+            ):
+                runs[-1].append(child)
+            else:
+                runs.append([])
+        for run in runs:
+            if not any(
+                _is_candidate(node.parent)
+                and _has_translatable_text(protect_fragment(str(node))[0])
+                and _text_owner(node.parent, attribute_targets) is owner
+                for child in run
+                for node in ([child] if type(child) is NavigableString
+                             else child.find_all(string=True))
+                if type(node) is NavigableString and isinstance(node.parent, Tag)
+            ):
+                continue
+            wrapper = soup.new_tag("span")
+            run[0].insert_before(wrapper)
+            for child in run:
+                wrapper.append(child.extract())
+            isolated.add(id(wrapper))
+    return isolated
+
+
+def _content_owners(
+    soup: BeautifulSoup, attribute_targets: set[int], isolated: set[int] | None = None
+) -> set[int]:
     owners: set[int] = set()
     for node in soup.find_all(string=True):
         if not isinstance(node, NavigableString) or isinstance(node, Comment):
@@ -251,20 +318,26 @@ def _content_owners(soup: BeautifulSoup, attribute_targets: set[int]) -> set[int
         protected, _ = protect_fragment(str(node))
         if not _has_translatable_text(protected):
             continue
-        owner = _text_owner(parent, attribute_targets)
+        owner = _text_owner(parent, attribute_targets, isolated)
         if owner is not None:
             owners.add(id(owner))
     return owners
 
 
-def _text_owner(parent: Tag, attribute_targets: set[int]) -> Tag | None:
+def _text_owner(
+    parent: Tag, attribute_targets: set[int], isolated: set[int] | None = None
+) -> Tag | None:
     ancestors = [
         node
         for node in (parent, *parent.parents)
         if isinstance(node, Tag) and _is_candidate(node)
     ]
     for names in (_BLOCK_TAGS, _STANDALONE_TEXT_TAGS, _FLOW_CONTAINER_TAGS):
-        owner = next((node for node in ancestors if node.name.lower() in names), None)
+        owner = next(
+            (node for node in ancestors if node.name.lower() in names
+             or (names is _FLOW_CONTAINER_TAGS and isolated and id(node) in isolated)),
+            None,
+        )
         if owner is not None:
             for descendant in ancestors:
                 if descendant is owner:
