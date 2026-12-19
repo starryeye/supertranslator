@@ -58,7 +58,7 @@ def test_native_web_jobs_select_new_integrity_and_workflow_tests(shell_index):
     assert selections[shell_index] >= {
         "test_preformatted_analysis.py", "test_preformatted_projection.py",
         "test_preformatted_runtime.py", "test_preformatted_pipeline.py",
-        "test_anchored_creation.py", "test_cli_contract.py", "test_qa.py",
+        "test_anchored_creation.py", "test_cli_contract.py", "test_qa.py", "test_capture.py",
         "test_pipeline.py", "test_plugin_layout.py", "test_renamed_identity.py", "test_reader.py",
         "test_web_review.py", "test_web_content.py", "test_render_workflow.py",
         "test_review_skill_contract.py", "test_ci_contract.py",

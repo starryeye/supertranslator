@@ -273,6 +273,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     capture = subparsers.add_parser("capture", help="Capture a public web page.")
     capture.add_argument("url")
+    capture.add_argument("--render-diagrams", action="store_true", help="Require browser capture of diagrams on pages without a recognizable declaration.")
     _add_run_dir(capture)
     capture.set_defaults(handler=_capture_command)
 
@@ -414,7 +415,7 @@ def _capture_command(args: argparse.Namespace) -> None:
         _reject_if_link(args.run_dir / "capture.json")
     except (CLIContractError, OSError) as error:
         raise CaptureError(str(error)) from error
-    result = capture_page(url, args.run_dir)
+    result = capture_page(url, args.run_dir, render_diagrams=args.render_diagrams)
     payload = {
         "asset_map": result.asset_map,
         "captured_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),

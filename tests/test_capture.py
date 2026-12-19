@@ -3,12 +3,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import gzip
+import json
 import socket
 import time
 from pathlib import Path
 
 import httpx
 import pytest
+from bs4 import BeautifulSoup
+from PIL import Image
 from tinycss2.ast import ParseError
 
 import supertranslator.capture as capture_module
@@ -19,6 +22,7 @@ from supertranslator.capture import (
     _serialize_css_parse_error,
     capture_page,
 )
+from supertranslator.cli import _read_capture
 
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "site"
@@ -74,6 +78,69 @@ def test_capture_rewrites_assets_and_preserves_links(tmp_path: Path) -> None:
     css_path = tmp_path / result.asset_map["https://example.com/docs/theme.css"]
     assert 'url("' in css_path.read_text("utf-8")
     assert "img/bg.svg" not in css_path.read_text("utf-8")
+
+
+def test_capture_preserves_browser_generated_diagrams_as_ordered_critical_images(tmp_path: Path) -> None:
+    html = """<!doctype html><main><h1>Spec</h1><h2>Components</h2>
+      <div data-diagram aria-label="Component map"></div><p>Component description.</p>
+      <h2>Flow</h2><div data-diagram aria-label="Request flow"></div><p>Flow description.</p>
+      <div style="position:fixed;inset:0;background:red;z-index:9999">Site overlay</div>
+      <svg aria-hidden="true" viewBox="0 0 32 20"><rect width="32" height="20"/></svg></main>
+      <script src="/diagram.js"></script>"""
+    script = """setTimeout(() => {
+      for (const [index, node] of Array.from(document.querySelectorAll('[data-diagram]')).entries()) {
+        node.innerHTML = '<svg role="img" aria-label="' + node.getAttribute('aria-label') +
+          '" width="140" height="80"><rect width="140" height="80" fill="' +
+          (index ? 'green' : 'blue') + '"/></svg>';
+      }
+    }, 100);"""
+    result = capture_page("https://example.com/", tmp_path, transport=mock_transport({
+        "https://example.com/": (200, html.encode(), "text/html"),
+        "https://example.com/diagram.js": (200, script.encode(), "text/javascript"),
+    }))
+    body = BeautifulSoup(result.source_html.read_bytes(), "lxml")
+    nodes = body.select("main h2, main img, main p")
+    assert [node.get("alt") if node.name == "img" else node.text for node in nodes] == [
+        "Components", "Component map", "Component description.", "Flow", "Request flow", "Flow description.",
+    ]
+    assert body.find("script") is None
+    paths = [node["src"] for node in nodes if node.name == "img"]
+    assert len(set(paths)) == 2
+    assert set(paths) == set(result.critical_assets)
+    (tmp_path / "capture.json").write_text(json.dumps({
+        "asset_map": result.asset_map,
+        "captured_at": "2026-12-19T01:00:00Z",
+        "critical_assets": result.critical_assets,
+        "final_url": result.final_url,
+        "fingerprints": result.fingerprints,
+        "missing_optional_assets": result.missing_optional_assets,
+        "optional_assets": result.optional_assets,
+        "requested_url": result.requested_url,
+    }), encoding="utf-8")
+    assert set(_read_capture(tmp_path)["asset_map"].values()) == set(paths)
+    for path, fill in zip(paths, [(0, 0, 255), (0, 128, 0)], strict=True):
+        image = (tmp_path / path).read_bytes()
+        assert image.startswith(b"\x89PNG\r\n\x1a\n")
+        assert result.fingerprints[path] == hashlib.sha256(image).hexdigest()
+        with Image.open(tmp_path / path) as decoded:
+            assert decoded.convert("RGB").getpixel((40, 40)) == fill
+
+
+def test_capture_fails_when_a_declared_diagram_never_renders(tmp_path: Path) -> None:
+    html = "<main><h1>Spec</h1><div data-diagram></div><p>Body.</p></main>"
+    transport = mock_transport({"https://example.com/": (200, html.encode(), "text/html")})
+
+    with pytest.raises(CaptureError, match="diagram.*did not render"):
+        capture_page("https://example.com/", tmp_path, transport=transport)
+    assert not (tmp_path / "source.html").exists()
+
+
+def test_capture_does_not_silently_discard_serialized_mermaid_component(tmp_path: Path) -> None:
+    html = """<main><h1>Spec</h1><p>Body.</p></main>
+    <template>return _jsx(Mermaid, {chart:`graph LR\\nA --&gt; B`})</template>"""
+    transport = mock_transport({"https://example.com/": (200, html.encode(), "text/html")})
+    with pytest.raises(CaptureError, match="diagram.*did not render"):
+        capture_page("https://example.com/", tmp_path, transport=transport)
 
 
 def test_missing_stylesheet_is_fatal_but_image_is_warning(tmp_path: Path) -> None:

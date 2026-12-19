@@ -2537,3 +2537,22 @@ def test_optional_normalization_report_is_typed_and_legacy_is_omitted(tmp_path):
     report = (tmp_path / 'normalized.md').read_text()
     assert '## Preformatted normalization' in report
     assert 'literal-table' in report and '3' * 64 in report
+
+
+def test_browser_qa_requires_captured_diagram_to_render_at_mobile_width(tmp_path: Path) -> None:
+    from PIL import Image
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    filename = "rendered-diagram-1-5298a902b542d23c74ae.png"
+    Image.new("RGB", (40, 30), "blue").save(assets / filename)
+    output = tmp_path / "index.html"
+    output.write_text(
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<style>@media (max-width: 500px){img {display:none}}</style>'
+        f'<main><h1>그림</h1><img alt="구성도" src="assets/{filename}"></main>',
+        encoding="utf-8",
+    )
+    required, _, _, _ = _run_browser_checks(output, tmp_path / "screens")
+    assert [issue.code for issue in required] == ["viewport-rendered-diagrams-unavailable"]
+    assert list(required[0].evidence["viewports"]) == ["narrow-390x844"]

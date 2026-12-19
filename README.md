@@ -509,6 +509,15 @@ recursive site translation, publishing, or guaranteed pixel-identical line wrapp
 Missing optional images or fonts may remain origin fallbacks and are reported as warnings;
 missing critical HTML or CSS fails the run.
 
+Recognizable browser-rendered diagrams are captured as required offline PNG assets
+in their source positions. The browser uses a fresh sandboxed context and the same
+bounded public URL fetcher as static capture. Run `capture --render-diagrams` for a
+page that does not declare its diagrams in a recognized form. This is not general
+support for JavaScript-only applications, interactive graphics, or unrestricted pages.
+If a declared diagram cannot be captured or is not displayed during final browser QA,
+the run fails rather than omitting it. Diagram artwork and labels inside it remain
+as in the original; translation can apply to surrounding captions and alternate text.
+
 The PDF workflow accepts one readable local/attached PDF or public HTTP(S) PDF, up to
 50 MiB and 500 pages, only when its required text is selectable. It rejects scanned,
 encrypted, malformed, oversized, over-page-limit, non-PDF, private-network, authenticated,

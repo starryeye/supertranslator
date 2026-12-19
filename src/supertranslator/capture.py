@@ -26,6 +26,7 @@ from supertranslator.network import (
     fetch_limited,
 )
 from supertranslator.paths import validate_public_url
+from supertranslator.rendered_diagrams import DiagramCaptureError, diagram_expectation, freeze_diagrams
 
 
 MAX_REDIRECTS = 5
@@ -102,6 +103,8 @@ def capture_page(
     url: str,
     run_dir: Path,
     transport: httpx.BaseTransport | None = None,
+    *,
+    render_diagrams: bool = False,
 ) -> CaptureResult:
     """Capture one public HTML page and rewrite its static dependencies offline."""
     try:
@@ -141,6 +144,27 @@ def capture_page(
         except (LookupError, UnicodeDecodeError) as error:
             raise CaptureError(f"HTML response could not be decoded as {encoding}") from error
         _validate_supported_html(source_text)
+        diagrams = diagram_expectation(source_text)
+        if diagrams or render_diagrams:
+            try:
+                snapshot = freeze_diagrams(
+                    source_text, urldefrag(final_url)[0], max(1, diagrams), capture.fetch,
+                    lambda index, png: f"assets/rendered-diagram-{index}-{sha256_bytes(png)[:20]}.png",
+                )
+            except DiagramCaptureError as error:
+                raise CaptureError(str(error)) from error
+            _validate_supported_html(snapshot.html)
+            source_text = snapshot.html
+            for path, data in snapshot.images.items():
+                budget.add_emitted(len(data))
+                atomic_write(run_dir / path, data)
+                # A reserved, document-local provenance key, not a fetchable
+                # image URL. Keep generated assets inside the existing contract.
+                source_key = f"{urldefrag(final_url)[0]}#supertranslator-{PurePosixPath(path).stem}"
+                capture.asset_map[source_key] = path
+                capture.fingerprints[path] = sha256_bytes(data)
+                capture.critical_assets.add(path)
+                capture.generated_images.add(path)
         rendered = capture.rewrite_html(source_text, final_url)
         rendered_bytes = rendered.encode("utf-8")
         budget.add_emitted(len(rendered_bytes))
@@ -181,6 +205,7 @@ class _Capture:
         self.optional_assets: set[str] = set()
         self._complete_assets: set[str] = set()
         self._failed_assets: set[str] = set()
+        self.generated_images: set[str] = set()
 
     def fetch(self, url: str, limit: int, label: str) -> tuple[httpx.Response, bytes]:
         try:
@@ -260,8 +285,13 @@ class _Capture:
 
         for tag in soup.find_all(["img", "source"]):
             if tag.has_attr("src"):
-                absolute = self._absolute_reference(base_url, str(tag["src"]))
-                tag["src"] = self.capture_asset(absolute, critical=False, expected_kind="image")
+                source = str(tag["src"])
+                path = source.removeprefix("./")
+                if path in self.generated_images:
+                    tag["src"] = path
+                else:
+                    absolute = self._absolute_reference(base_url, source)
+                    tag["src"] = self.capture_asset(absolute, critical=False, expected_kind="image")
             if tag.has_attr("srcset"):
                 tag["srcset"] = self._rewrite_srcset(str(tag["srcset"]), base_url)
 

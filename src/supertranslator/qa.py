@@ -36,7 +36,7 @@ from supertranslator.web_content import (
 _TOKEN_PATTERN = re.compile(r"⟦WT:\d{6}⟧")
 _URL_CANDIDATE_PATTERN = re.compile(_URL_PATTERN, re.IGNORECASE)
 _VIEWPORTS = (("desktop-1440x900", 1440, 900), ("narrow-390x844", 390, 844))
-_BROWSER_METRICS = """(() => {
+_BROWSER_METRICS = r"""(() => {
   const stylesheetFailures = [];
   const visited = new Set();
   function inspectStylesheet(sheet, href) {
@@ -69,9 +69,17 @@ _BROWSER_METRICS = """(() => {
     const sheet = [...document.styleSheets].find(item => item.ownerNode === owner);
     inspectStylesheet(sheet, href);
   }
+  const broken = img => !img.complete || img.naturalWidth === 0;
+  const isCapturedDiagram = img => /^assets\/rendered-diagram-\d+-[0-9a-f]{20}\.png$/.test(
+    (img.getAttribute('src') || '').replace(/^\.\//, '')
+  );
   return {
     horizontalOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
-    brokenImages: [...document.images].filter(img => !img.complete || img.naturalWidth === 0).map(img => img.src),
+    brokenImages: [...document.images].filter(img => !isCapturedDiagram(img) && broken(img)).map(img => img.src),
+    unavailableDiagrams: [...document.images].filter(img => isCapturedDiagram(img) && (
+      broken(img) || !img.getBoundingClientRect().width || !img.getBoundingClientRect().height ||
+      !img.checkVisibility({opacityProperty: true, visibilityProperty: true})
+    )).map(img => img.getAttribute('src')),
     clippedText: [...document.querySelectorAll('main *')].filter(el => el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX === 'hidden').length,
     stylesheetFailures
   };
@@ -1434,6 +1442,7 @@ def _run_browser_checks(
     screenshots: list[Path] = []
     metrics: dict[str, dict[str, object]] = {}
     stylesheet_failures: dict[str, list[dict[str, str]]] = {}
+    unavailable_diagrams: dict[str, list[str]] = {}
     blocked: dict[str, set[str]] = {}
     server: _LoopbackServer | None = None
     try:
@@ -1503,6 +1512,8 @@ def _run_browser_checks(
                             status = None if response is None else response.status
                             raise RuntimeError(f"loopback page returned status {status}")
                         observed = page.evaluate(_BROWSER_METRICS)
+                        if observed["unavailableDiagrams"]:
+                            unavailable_diagrams[label] = sorted(observed["unavailableDiagrams"])
                         viewport_stylesheet_failures = [
                             {
                                 "href": str(item["href"]),
@@ -1590,6 +1601,14 @@ def _run_browser_checks(
                 "viewport-broken-images",
                 "One or more optional images did not render offline.",
                 {"viewports": broken},
+            )
+        )
+    if unavailable_diagrams:
+        required.append(
+            _required(
+                "viewport-rendered-diagrams-unavailable",
+                "A captured document diagram did not load or is not visible.",
+                {"viewports": unavailable_diagrams},
             )
         )
     if stylesheet_failures:
